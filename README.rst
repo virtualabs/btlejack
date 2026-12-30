@@ -349,7 +349,7 @@ If you have previously enabled **virtual ethernet over USB** (RNDIS), e.g. to se
 Bluetooth LE 5 & 5.1 support
 ============================
 
-This version supports Bluetooth Low Energy versions 5 and 5.1 and especially the new *channel selectrion algorithm* introduced
+This version supports Bluetooth Low Energy versions 5 and 5.1 and especially the new *channel selection algorithm* introduced
 in version 5 (CSA #2). However, since the hardware used does not support the two new PHYs added from version 5, it will only be
 able to sniff, jam, and maybe hijack connections using the **1Mbps uncoded PHY**.
 
