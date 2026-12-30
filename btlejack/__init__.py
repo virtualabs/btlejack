@@ -275,17 +275,20 @@ def main():
         }
 
         if os.name == 'posix':
-            mount_output = check_output(['mount']).splitlines()
-            mounted_volumes = [x.split()[2] for x in mount_output]
             flashed = 0
-            for volume in mounted_volumes:
-                if re.match(b'.*MICROBIT[0-9]*$', volume):
+            for line in check_output(['mount']).splitlines():
+                line = line.decode('ascii', errors='replace')
+                # Capture the mount point of a MICROBIT volume, tolerating
+                # spaces and a trailing index (e.g. macOS "MICROBIT 1"). The
+                # old split()[2] + MICROBIT[0-9]*$ match dropped those (#41).
+                match = re.match(r'^\S+ on (.*MICROBIT(?:\s?[0-9]+)?)', line)
+                if match:
+                    vol = match.group(1)
                     # Determine Micro:Bit version, as specified in
                     # https://microbit.org/get-started/user-guide/firmware/
                     try:
                         # Retrieve firmware version
                         firmware_version = 0
-                        vol = volume.decode('ascii')
                         details_path = os.path.join(vol, 'DETAILS.TXT')
                         if os.path.exists(details_path) and os.path.isfile(details_path):
                             # Read DETAILS.TXT
