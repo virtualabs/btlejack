@@ -1,6 +1,13 @@
 *.pyc
 __pycache__/
-*.egg-info
+*.egg-info/
 *.egg
+build/
 dist/
 wheels/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
