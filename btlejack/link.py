@@ -2,16 +2,41 @@
 Link module.
 """
 
+from struct import unpack
+from threading import Lock
+
 from serial import Serial
 from serial.tools.list_ports import comports
-from struct import pack, unpack
-from threading import Lock
-from btlejack.packets import (Packet, PacketRegistry, ResetCommand,
-    VersionCommand, ScanConnectionsCommand, RecoverCrcInitCommand,
-    RecoverResponse, ResetResponse, VersionResponse, ScanConnectionsResponse,
-    AccessAddressNotification, SniffConnReqCommand, SniffConnReqResponse,
-    ConnectionRequestNotification, EnableJammingCommand, EnableJammingResponse,
-    EnableHijackingCommand, EnableHijackingResponse)
+
+from btlejack.packets import (
+    EnableHijackingCommand,
+    EnableHijackingResponse,
+    EnableJammingCommand,
+    EnableJammingResponse,
+    Packet,
+    PacketRegistry,
+    ResetCommand,
+    ResetResponse,
+    ScanConnectionsCommand,
+    ScanConnectionsResponse,
+    VersionCommand,
+    VersionResponse,
+)
+
+
+def list_devices():
+    """
+    Enumerate connected Micro:Bit devices.
+
+    @return list of (port_device, description) tuples.
+    """
+    devices = []
+    for port in comports():
+        name = (port.description or '') + ' ' + (port.name or '')
+        if port.vid == 0x0D28 or 'MICROBIT' in name.upper():
+            devices.append((port.device, port.description))
+    return devices
+
 
 class DeviceError(Exception):
     """
@@ -19,7 +44,7 @@ class DeviceError(Exception):
     """
     def __init__(self, message):
         self._message = message
-        super().__init__(self)
+        super().__init__(message)
 
     def __str__(self):
         return "<DeviceError message='%s'" % self._message
@@ -40,18 +65,17 @@ class Link(object):
         # if no interface is provided
         if interface is None:
             for port in comports():
-                if type(port) is tuple:
-                    if "VID:PID=0d28:0204" in port[-1]:
-                        interface = port[0]
-                        break
-                elif port.vid == 0x0D28 and port.pid == 0x0204:
+                if port.vid == 0x0D28 and port.pid == 0x0204:
                     interface = port.device
                     break
 
         # If no interface found, we cannot do anything as we need at least
         # one Micro:bit device connected.
         if interface is None:
-            raise DeviceError('No Micro:Bit connected')
+            raise DeviceError(
+                'No Micro:Bit connected. Plug in a Micro:Bit flashed with '
+                'btlejack firmware, or pass an explicit device with -d.'
+            )
 
         # If an interface was found, continue
         self.interface = Serial(interface, baudrate, timeout=0)
@@ -77,7 +101,7 @@ class Link(object):
         """
         Check if a serial port is open.
         """
-        return (not self.interface.is_open)
+        return self.interface.is_open
 
     def readable(self):
         """
@@ -89,44 +113,39 @@ class Link(object):
         """
         Send a packet
         """
-        self.lock.acquire()
-        raw_pkt = packet.toBytes()
-        result = self.interface.write(raw_pkt)
-        self.lock.release()
-        return result
+        with self.lock:
+            raw_pkt = packet.toBytes()
+            return self.interface.write(raw_pkt)
 
     def async_read(self):
         """
         Read packet from serial.
         """
-        self.lock.acquire()
+        with self.lock:
+            # append data
+            self.rx_buffer += self.interface.read()
 
-        # append data
-        self.rx_buffer += self.interface.read()
+            # ensure first byte start with 0xbc
+            if len(self.rx_buffer) > 0:
+                if self.rx_buffer[0] != 0xbc:
+                    try:
+                        pkt_start = self.rx_buffer.index(0xbc)
+                        self.rx_buffer = self.rx_buffer[pkt_start:]
+                    except ValueError:
+                        self.rx_buffer = bytes()
 
-        # ensure first byte start with 0xbc
-        if len(self.rx_buffer) > 0:
-            if self.rx_buffer[0] != 0xbc:
-                try:
-                    pkt_start = self.rx_buffer.index(0xbc)
-                    self.rx_buffer = self.rx_buffer[pkt_start:]
-                except ValueError:
-                    self.rx_buffer = bytes()
+            # check if we got a valid packet
+            if len(self.rx_buffer) >= 4:
+                pkt_size = unpack('<H', self.rx_buffer[2:4])[0]
+                # check if we got a complete packet
+                if len(self.rx_buffer) >= (pkt_size + 5):
+                    # yep, parse this packet
+                    packet = Packet.fromBytes(self.rx_buffer[:pkt_size+5])
+                    self.rx_buffer = self.rx_buffer[pkt_size+5:]
+                    return packet
 
-        # check if we got a valid packet
-        if len(self.rx_buffer) >= 4:
-            pkt_size = unpack('<H', self.rx_buffer[2:4])[0]
-            # check if we got a complete packet
-            if len(self.rx_buffer) >= (pkt_size + 5):
-                # yep, parse this packet
-                packet = Packet.fromBytes(self.rx_buffer[:pkt_size+5])
-                self.rx_buffer = self.rx_buffer[pkt_size+5:]
-                self.lock.release()
-                return packet
-
-        # otherwise, return None
-        self.lock.release()
-        return None
+            # otherwise, return None
+            return None
 
     def read(self):
         """
@@ -167,14 +186,14 @@ class Link(object):
         Enable jamming.
         """
         self.write(EnableJammingCommand(enabled))
-        pkt = self.wait_packet(EnableJammingResponse)
+        self.wait_packet(EnableJammingResponse)
 
     def enable_hijacking(self, enabled=False):
         """
         Enable hijacking (enables jamming too :p).
         """
         self.write(EnableHijackingCommand(enabled))
-        pkt = self.wait_packet(EnableHijackingResponse)
+        self.wait_packet(EnableHijackingResponse)
 
     def scan_access_addresses(self):
         self.write(ScanConnectionsCommand())
@@ -185,29 +204,4 @@ class Link(object):
             pkt = PacketRegistry.decode(self.read())
             if isinstance(pkt, AccessAddressNotification):
                 yield pkt
-        """
-
-    def recover_connection(self, access_address, channel_map=None, hop_interval=None):
-        """
-        Recover an existing connection.
-        """
-        self.write(RecoverCrcInitCommand(access_address, channel_map, hop_interval))
-        self.wait_packet(RecoverResponse)
-        while True:
-            # get packet
-            pkt = PacketRegistry.decode(self.read())
-            yield pkt
-
-    def sniff_connection(self, bd_address, channel=37):
-        """
-        Listen for packets
-        """
-        p = SniffConnReqCommand(bd_address, channel)
-        self.write(p)
-        self.wait_packet(SniffConnReqResponse)
-        """
-        while True:
-            # get packet
-            pkt = PacketRegistry.decode(self.read())
-            yield pkt
         """

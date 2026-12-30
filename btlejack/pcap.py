@@ -4,13 +4,17 @@ Quick'n'dirty Pcap module
 This module only provides a specific class able to write
 PCAP files with Bluetooth Low Energy Link Layer.
 """
+import json
 import os
-from io import BytesIO
+from io import BytesIO, StringIO
 from struct import pack
 
+from btlejack.dissect.l2cap import L2CAP
+
+
 class FifoError(Exception):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, message="FIFO error"):
+        super().__init__(message)
 
 
 class PcapBleWriter(object):
@@ -31,14 +35,17 @@ class PcapBleWriter(object):
         if fifo is None:
             self.fifo = None
         else:
+            # os.mkfifo does not exist on Windows.
+            if not hasattr(os, 'mkfifo'):
+                raise FifoError('FIFO unsupported on this platform')
             try:
                 # check if fifo already exists
                 if not os.path.exists(fifo):
                     os.mkfifo(fifo)
                 print('[i] Waiting for wireshark ...')
                 self.fifo = open(fifo, 'wb')
-            except IOError as fifo_err:
-                raise FifoError()
+            except (OSError, AttributeError) as e:
+                raise FifoError() from e
 
         # write headers
         self.write_header()
@@ -88,7 +95,7 @@ class PcapBleWriter(object):
         self.output.write(pkt_header)
         self.write_fifo(pkt_header)
 
-    def payload(self, aa, packet):
+    def payload(self, aa: int, packet: bytes) -> bytes:
         """
         Generates Bluetooth LE LL packet format.
         You must override this method for every inherited
@@ -96,7 +103,7 @@ class PcapBleWriter(object):
         """
         return pack('<I', aa) + packet[10:]+ pack('<BBB',0,0,0) # fake CRC for now
 
-    def write_packet(self, ts_sec, ts_usec, aa, packet):
+    def write_packet(self, ts_sec: int, ts_usec: int, aa: int, packet: bytes) -> None:
         """
         Add packet to PCAP output.
 
@@ -162,8 +169,10 @@ class PcapNordicTapWriter(PcapBleWriter):
         payload_data = packet[:10] + pack('<I', aa) + packet[10:]
         payload_data += pack('<BBB', 0, 0, 0)
         pkt_size = len(payload_data)
-        if pkt_size > 256:
-            pkt_size = 256
+        if pkt_size > 255:
+            # pkt_size is packed as a single byte below; cap at 255 and
+            # truncate the payload to match (payload_data[:pkt_size]).
+            pkt_size = 255
 
         payload_header = pack(
             '<BBBBHB',
@@ -176,3 +185,87 @@ class PcapNordicTapWriter(PcapBleWriter):
         )
 
         return payload_header + payload_data[:pkt_size]
+
+
+def _att_to_dict(attr) -> dict:
+    """
+    Convert a dissected ATT Attribute into a JSON-serializable dict.
+    """
+    out = {'type': type(attr).__name__, 'opcode': getattr(attr, 'opcode', None)}
+    for key, value in vars(attr).items():
+        if key == 'opcode':
+            continue
+        if isinstance(value, (bytes, bytearray)):
+            out[key] = value.hex()
+        elif isinstance(value, (int, str)) or value is None:
+            out[key] = value
+        else:
+            out[key] = str(value)
+    return out
+
+
+def _dissect_att(packet: bytes):
+    """
+    Best-effort ATT dissection of a BLE LL data PDU payload.
+
+    The LL PDU is `packet`; its 2-byte LL header precedes the L2CAP frame,
+    so L2CAP starts at offset 2. Returns a dict or None (never raises).
+    """
+    try:
+        att = L2CAP.from_bytes(packet[2:]).payload
+        if att is None or att.payload is None:
+            return None
+        return _att_to_dict(att.payload)
+    except Exception:
+        # Arbitrary/encrypted bytes must never crash the writer.
+        return None
+
+
+class JsonLinesWriter(object):
+    """
+    JSON Lines writer: one JSON object per captured packet, per line.
+
+    Implements the writer interface (write_packet/payload/close). Unlike the
+    PCAP writers it is not tied to a DLT; it emits structured JSON instead.
+    """
+
+    def __init__(self, output=None):
+        if output is None:
+            self.output = StringIO()
+        else:
+            self.output = open(output, 'w', encoding='utf-8')
+
+    def payload(self, aa: int, packet: bytes) -> dict:
+        """
+        Build the per-packet JSON object (without the timestamp).
+
+        `packet` is the full captured frame (10-byte metadata header + LL PDU),
+        matching the convention the PCAP writers use. We strip the metadata and
+        emit the LL PDU. channel/rssi live in the metadata but its layout is not
+        decoded here, so they are reported as null.
+        """
+        pdu = bytes(packet)[10:]
+        return {
+            'aa': '0x%08x' % (aa & 0xffffffff),
+            'channel': None,
+            'rssi': None,
+            'hex': pdu.hex(),
+            'att': _dissect_att(pdu),
+        }
+
+    def write_packet(self, ts_sec: int, ts_usec: int, aa: int, packet: bytes) -> None:
+        """
+        Emit one JSON line for the packet and flush.
+        """
+        obj = {'ts': ts_sec + ts_usec / 1000000.0}
+        obj.update(self.payload(aa, packet))
+        self.output.write(json.dumps(obj) + '\n')
+        self.output.flush()
+
+    def close(self) -> None:
+        """
+        Flush and close the output stream.
+        """
+        self.output.flush()
+        if not isinstance(self.output, StringIO):
+            self.output.close()

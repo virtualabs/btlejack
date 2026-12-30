@@ -2,13 +2,44 @@
 BtleJack jobs.
 """
 
-from threading import Thread, Lock
-
 from serial.tools.list_ports import comports
 
-from btlejack.packets import *
 from btlejack.interface import AbstractInterface
-from btlejack.link import Link, DeviceError
+from btlejack.link import DeviceError, Link
+from btlejack.packets import (
+    RecoverBle5ChmCommand,
+    RecoverBle5Prng,
+    RecoverChmCommand,
+    RecoverCrcInitCommand,
+    RecoverHopCommand,
+    RecoverResponse,
+    ScanConnectionsCommand,
+    ScanConnectionsResponse,
+    SendPacketCommand,
+    SniffConnReqCommand,
+    SniffConnReqResponse,
+)
+
+
+def split_channels(nb_devices, nb_channels=37):
+    """
+    Split the BLE data channel range [0, nb_channels) into nb_devices
+    contiguous (start, stop) ranges, giving the last device the remainder.
+
+    @param nb_devices   int number of sniffing devices (>= 1)
+    @param nb_channels  int total number of channels to cover
+    @return list of (start, stop) tuples, one per device
+    """
+    n = int(nb_channels / nb_devices)
+    ranges = []
+    start = 0
+    for i in range(nb_devices):
+        if i < (nb_devices - 1):
+            ranges.append((start, start + n))
+            start += n
+        else:
+            ranges.append((start, nb_channels))
+    return ranges
 
 class SingleSnifferInterface(AbstractInterface):
     """
@@ -21,7 +52,7 @@ class SingleSnifferInterface(AbstractInterface):
         """
         Constructor.
         """
-        self.link = Link(interface=device, baudrate=115200)
+        self.link = Link(interface=device, baudrate=baudrate)
         super().__init__(self.link)
 
         # reset and request version.
@@ -279,8 +310,8 @@ class MultiSnifferInterface(AbstractInterface):
         """
         # pick an idling interface
         link = self.get_free_interface()
-        link.set_timeout(0.1)
         if link is not None:
+            link.set_timeout(0.1)
             link.recover_crcinit(access_address)
 
     def recover_hop(self, access_address, crcinit, chm):
@@ -290,8 +321,8 @@ class MultiSnifferInterface(AbstractInterface):
         # No collaboration on this one.
         self.reset()
         link = self.get_free_interface()
-        link.set_timeout(0.1)
         if link is not None:
+            link.set_timeout(0.1)
             link.recover_hop(access_address, crcinit, chm)
         super().recover_hop()
 
@@ -301,8 +332,8 @@ class MultiSnifferInterface(AbstractInterface):
         """
         self.reset()
         link = self.get_free_interface()
-        link.set_timeout(0.1)
         if link is not None:
+            link.set_timeout(0.1)
             link.recover_prng(access_address, crcinit, chm, hop_interval)
 
     def recover_chm(self, access_address, crcinit, timeout=0, v5=False):
@@ -312,15 +343,7 @@ class MultiSnifferInterface(AbstractInterface):
         self.active_link = None
 
         # create mapping ranges
-        n = int(37 / nb_devices)
-        ranges = []
-        start = 0
-        for i in range(nb_devices):
-            if i < (nb_devices-1):
-                ranges.append((start, start+n))
-                start += n
-            else:
-                ranges.append((start, 37))
+        ranges = split_channels(nb_devices)
 
         for i,link in enumerate(self.interfaces):
             link.reset()
