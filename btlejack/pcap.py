@@ -137,10 +137,15 @@ class PcapBlePHDRWriter(PcapBleWriter):
         """
         Generate payload with specific header.
         """
+        # packet[3] is the capture RSSI magnitude; report it as negative dBm
+        # instead of a fixed -40 (issue #68). Clamp to the signed-byte floor.
+        rssi = -packet[3] if len(packet) > 3 else -40
+        if rssi < -128:
+            rssi = -128
         payload_header = pack(
             '<BbbBIH',
             packet[2],
-            -40,
+            rssi,
             -100,
             0,
             aa,
@@ -241,14 +246,15 @@ class JsonLinesWriter(object):
 
         `packet` is the full captured frame (10-byte metadata header + LL PDU),
         matching the convention the PCAP writers use. We strip the metadata and
-        emit the LL PDU. channel/rssi live in the metadata but its layout is not
-        decoded here, so they are reported as null.
+        emit the LL PDU, plus the channel (metadata byte 2) and RSSI (negative
+        dBm from byte 3), the same fields the ll_phdr PCAP writer carries.
         """
-        pdu = bytes(packet)[10:]
+        raw = bytes(packet)
+        pdu = raw[10:]
         return {
             'aa': '0x%08x' % (aa & 0xffffffff),
-            'channel': None,
-            'rssi': None,
+            'channel': raw[2] if len(raw) > 2 else None,
+            'rssi': -raw[3] if len(raw) > 3 else None,
             'hex': pdu.hex(),
             'att': _dissect_att(pdu),
         }

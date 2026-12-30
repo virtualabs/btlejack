@@ -81,7 +81,7 @@ def test_pcap_phdr_dlt_and_payload():
     # 10-byte PHDR header then the LL-LL payload.
     chan, rssi1, rssi2, flags0, aa_field, flags = unpack('<BbbBIH', payload[:10])
     assert chan == pkt[2]
-    assert rssi1 == -40
+    assert rssi1 == -pkt[3]  # real capture RSSI, not a fixed -40 (#68)
     assert rssi2 == -100
     assert aa_field == AA
     assert flags == 0x813
@@ -125,8 +125,8 @@ def test_jsonl_keys_and_values_att():
     assert set(obj) == {'ts', 'aa', 'channel', 'rssi', 'hex', 'att'}
     assert obj['ts'] == 5.5
     assert obj['aa'] == '0x12345678'
-    assert obj['channel'] is None
-    assert obj['rssi'] is None
+    assert obj['channel'] == 0   # metadata byte 2 (zeroed in the fixture)
+    assert obj['rssi'] == 0      # -metadata byte 3
     assert obj['hex'] == _ll_pdu_with_att().hex()   # metadata stripped
     assert isinstance(obj['att'], dict)
     assert obj['att']['type'] == 'WriteRequest'
@@ -173,3 +173,28 @@ def test_split_channels_contiguous_non_overlapping_ends_at_37(nb):
         assert stop == nxt_start        # contiguous, no gaps / overlaps
     for start, stop in ranges:
         assert start < stop             # every range is non-empty
+
+
+def test_jsonl_channel_rssi_from_metadata():
+    # channel = metadata byte 2, rssi = -(metadata byte 3) (#68).
+    meta = bytes([0, 0, 17, 62]) + bytes(6)   # channel 17, rssi magnitude 62
+    w = JsonLinesWriter(output=None)
+    w.write_packet(1, 0, AA, meta + _ll_pdu_with_att())
+    obj = json.loads(w.output.getvalue())
+    assert obj['channel'] == 17
+    assert obj['rssi'] == -62
+
+
+def test_connection_sniffer_pcap_not_double_stripped():
+    # Regression for #83: the -c path must hand the writer the FULL frame so
+    # PcapBleWriter strips the 10-byte header exactly once, not twice.
+    from btlejack.ui import CLIConnectionSniffer
+    sniffer = object.__new__(CLIConnectionSniffer)   # bypass device init
+    sniffer.output = PcapBleWriter(output=None)
+    sniffer.access_address = AA
+    pdu = _ll_pdu_with_att()
+    pkt = type('P', (), {'data': _META + pdu})()
+    sniffer.on_ll_packet(pkt)
+    out = sniffer.output.output.getvalue()
+    assert pdu in out            # LL PDU survives intact
+    assert (_META + pdu) not in out   # metadata header was stripped

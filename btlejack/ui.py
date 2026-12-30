@@ -21,7 +21,6 @@ from .dissect.att import (
 )
 from .dissect.l2cap import L2CAP, L2CAPException
 from .helpers import bytes_to_bd_addr
-from .pcap import JsonLinesWriter, PcapBlePHDRWriter, PcapNordicTapWriter
 from .spinner import Spinner
 from .supervisors import AccessAddressSniffer, ConnectionRecovery, ConnectionSniffer
 from .version import VERSION
@@ -439,13 +438,11 @@ class CLIConnectionSniffer(ConnectionSniffer):
         ts_sec = int(timestamp)
         ts_usec = int((timestamp - ts_sec)*1000000)
         if self.output is not None:
-
-            # Writers that consume the full captured frame (metadata + LL PDU)
-            # and strip the 10-byte header themselves.
-            if isinstance(self.output, (PcapNordicTapWriter, PcapBlePHDRWriter, JsonLinesWriter)):
-                self.output.write_packet(ts_sec, ts_usec, self.access_address, packet.data)
-            else:
-                self.output.write_packet(ts_sec, ts_usec, self.access_address, packet.data[10:])
+            # Every writer receives the full captured frame (10-byte metadata
+            # header + LL PDU) and strips the header itself. Pre-stripping here
+            # double-stripped it for plain pcap and produced malformed captures
+            # that Wireshark rejected (issue #83).
+            self.output.write_packet(ts_sec, ts_usec, self.access_address, packet.data)
 
         pkt_hex = hexdump(packet.data[10:])
         print('LL Data: ' + pkt_hex)
