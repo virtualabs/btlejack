@@ -7,6 +7,7 @@ required packet classes.
 
 from struct import pack, unpack
 
+
 class register_packet(object):
     """
     Decorator used to register packet classes with the corresponding operations
@@ -112,7 +113,7 @@ class Packet(object):
         Compute 8-bit CRC
         """
         c = previous
-        for i in list(data):
+        for i in data:
             c ^= i
         return c
 
@@ -121,6 +122,10 @@ class Packet(object):
         """
         Extract packet from bytes.
         """
+        # reject empty / too-short buffers (magic + header + crc = 5 bytes min)
+        if data is None or len(data) < 5:
+            return None
+
         # check magic
         if data[0] != 0xbc:
             return None
@@ -166,13 +171,8 @@ class Packet(object):
         """
         String representation.
         """
-        hex_payload = ' '.join(['%02x' % c for c in self.data])
-        return "<Packet op=%02x flags=%02x data='%s'>" % (
-            self.operation,
-            self.flags,
-            #self.data
-            hex_payload
-        )
+        hex_payload = ' '.join('%02x' % c for c in self.data)
+        return f"<Packet op={self.operation:02x} flags={self.flags:02x} data='{hex_payload}'>"
 
     def __repr__(self):
         """
@@ -280,7 +280,7 @@ class VersionResponse(Packet):
         super().__init__(Packet.OP_VERSION, bytes([major, minor]), Packet.F_CMD | Packet.F_RESP)
 
     def __str__(self):
-        return '<pkt> Version: %d %d' % (self.major, self.minor)
+        return f'<pkt> Version: {self.major} {self.minor}'
 
     def __repr__(self):
         return str(self)
@@ -291,7 +291,9 @@ class VersionResponse(Packet):
         """
         Parse major and minor versions.
         """
-        return VersionResponse(packet.data[0],packet.data[1])
+        if len(packet.data) < 2:
+            return None
+        return VersionResponse(packet.data[0], packet.data[1])
 
 
 class ScanConnectionsCommand(Packet):
@@ -332,7 +334,6 @@ class CollabChannelMapCommand(Packet):
             start,
             stop
         )
-        print(len(params))
         super().__init__(Packet.OP_CCHM, params, Packet.F_CMD)
 
 @register_packet(Packet.OP_CCHM, Packet.F_CMD | Packet.F_RESP)
@@ -372,21 +373,20 @@ class AccessAddressNotification(Packet):
         )
 
     def __str__(self):
-        return "<AccessAddressNotification channel='%d' rssi='%s' address='%02x:%02x:%02x:%02x'>" % (
-            self.channel,
-            str(-self.rssi),
-            (self.access_address & 0xff000000) >> 24,
-            (self.access_address & 0xff0000) >> 16,
-            (self.access_address & 0xff00) >> 8,
-            self.access_address & 0xff,
-
-        )
+        b3 = (self.access_address & 0xff000000) >> 24
+        b2 = (self.access_address & 0xff0000) >> 16
+        b1 = (self.access_address & 0xff00) >> 8
+        b0 = self.access_address & 0xff
+        return (f"<AccessAddressNotification channel='{self.channel}' "
+                f"rssi='{-self.rssi}' address='{b3:02x}:{b2:02x}:{b1:02x}:{b0:02x}'>")
 
     @staticmethod
     def from_raw(packet):
         """
         Convert raw packet to AccessAddressNotification.
         """
+        if len(packet.data) < 6:
+            return None
         channel = packet.data[0]
         rssi = packet.data[1]
         access_address = unpack('<I', packet.data[2:6])[0]
@@ -441,13 +441,7 @@ class RecoverBle5Prng(Packet):
     Recover connection's channel map command.
     """
     def __init__(self, access_address, crcinit, chm, hop_interval):
-        chm = bytes([
-            chm&0xff,
-            (chm&0xff00) >> 8,
-            (chm&0xff0000) >> 16,
-            (chm&0xff000000) >> 24,
-            (chm&0xff00000000) >> 32,
-        ])
+        chm = chm.to_bytes(5, 'little')
 
         params = pack('<BIBBB',
             4, # operation type is PRNG recovery for BLE5
@@ -467,13 +461,7 @@ class RecoverHopCommand(Packet):
     Recover connection's hopping parameters (interval and increment).
     """
     def __init__(self, access_address, crcinit, chm):
-        chm = bytes([
-            chm&0xff,
-            (chm&0xff00) >> 8,
-            (chm&0xff0000) >> 16,
-            (chm&0xff000000) >> 24,
-            (chm&0xff00000000) >> 32,
-        ])
+        chm = chm.to_bytes(5, 'little')
         payload = pack(
             '<BIBBB',
             2,
@@ -505,23 +493,11 @@ class RecoverConnectionCommand(Packet):
             payload = pack('<I', access_address)
             super().__init__(Packet.OP_RECOVER_AA, payload, Packet.F_CMD)
         elif hop is None:
-            chm = bytes([
-                chm&0xff,
-                (chm&0xff00) >> 8,
-                (chm&0xff0000) >> 16,
-                (chm&0xff000000) >> 24,
-                (chm&0xff00000000) >> 32,
-            ])
+            chm = chm.to_bytes(5, 'little')
             payload = pack('<I', access_address) + chm
             super().__init__(Packet.OP_RECOVER_AA_CHM, payload, Packet.F_CMD)
         else:
-            chm = bytes([
-                chm&0xff,
-                (chm&0xff00) >> 8,
-                (chm&0xff0000) >> 16,
-                (chm&0xff000000) >> 24,
-                (chm&0xff00000000) >> 32,
-            ])
+            chm = chm.to_bytes(5, 'little')
             payload = pack('<I', access_address) + chm + pack('<H', hop)
             super().__init__(Packet.OP_RECOVER_AA_CHM_HOPINTER, payload, Packet.F_CMD)
 
@@ -537,7 +513,9 @@ class RecoverConnectionResponse(Packet):
         elif operation == Packet.OP_RECOVER_AA_CHM:
             super().__init__(Packet.OP_RECOVER_AA_CHM, pack('<I', access_address), Packet.F_CMD | Packet.F_RESP)
         else:
-            pass
+            # Unknown recover operation: build a valid, inert packet instead of
+            # leaving the object half-initialized.
+            super().__init__(operation, pack('<I', access_address), Packet.F_CMD | Packet.F_RESP)
 
     @staticmethod
     def from_raw(packet):
@@ -565,7 +543,7 @@ class SniffConnReqResponse(Packet):
     def from_raw(packet):
         return SniffConnReqResponse()
 
-@register_packet(Packet.OP_SNIFF_CONREQ, Packet.F_CMD)
+@register_packet(Packet.OP_ENABLE_JAMMING, Packet.F_CMD)
 class EnableJammingCommand(Packet):
     """
     Sniff connection request packets command
@@ -589,7 +567,7 @@ class EnableJammingResponse(Packet):
     def from_raw(packet):
         return EnableJammingResponse()
 
-@register_packet(Packet.OP_SNIFF_CONREQ, Packet.F_CMD)
+@register_packet(Packet.OP_ENABLE_HIJACKING, Packet.F_CMD)
 class EnableHijackingCommand(Packet):
     """
     Hijacking command.
@@ -651,6 +629,8 @@ class CrcNotification(Packet):
 
     @staticmethod
     def from_raw(packet):
+        if len(packet.data) < 8:
+            return None
         access_address, crc = unpack('<II', packet.data[:8])
         return CrcNotification(access_address, crc)
 
@@ -671,6 +651,8 @@ class ChannelMapNotification(Packet):
 
     @staticmethod
     def from_raw(packet):
+        if len(packet.data) < 9:
+            return None
         access_address, chm_l, chm_h = unpack('<IIB', packet.data[:9])
         return ChannelMapNotification(access_address, chm_l | (chm_h << 32))
 
@@ -688,6 +670,8 @@ class HopIntervalNotification(Packet):
 
     @staticmethod
     def from_raw(packet):
+        if len(packet.data) < 6:
+            return None
         access_address, interval = unpack('<IH', packet.data[:6])
         return HopIntervalNotification(access_address, interval)
 
@@ -701,7 +685,9 @@ class HopIncrementNotification(Packet):
 
     @staticmethod
     def from_raw(packet):
-        access_address, increment = unpack('<IB', packet.data[:6])
+        if len(packet.data) < 5:
+            return None
+        access_address, increment = unpack('<IB', packet.data[:5])
         return HopIncrementNotification(access_address, increment)
 
 @register_packet(Packet.N_CSA2_PRNG, Packet.F_NOTIFICATION)
@@ -714,6 +700,8 @@ class Csa2PrngNotification(Packet):
 
     @staticmethod
     def from_raw(packet):
+        if len(packet.data) < 8:
+            return None
         access_address, prng_state = unpack('<II', packet.data[:8])
         return Csa2PrngNotification(access_address, prng_state)
 
@@ -814,9 +802,10 @@ class ConnectionRequestNotification(Packet):
         """
         Parse connection request packet.
         """
-        
-        # check packet size
-        assert packet.data[1] == 0x22
+        # check packet size (header byte + 0x22 payload = 36 bytes, and the
+        # length byte at offset 1 must say 0x22). asserts are stripped under -O.
+        if len(packet.data) < 36 or packet.data[1] != 0x22:
+            return None
 
         # save flags
         flags = packet.data[0] & 0xF0

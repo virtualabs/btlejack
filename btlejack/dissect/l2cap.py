@@ -2,7 +2,9 @@
 L2CAP Dissector/Assembler
 """
 from struct import pack, unpack
+
 from .att import ATT
+
 
 class L2CAPException(Exception):
     def __init__(self):
