@@ -9,6 +9,10 @@ version 2.2.0
 * Added a pytest test suite
 * Extracted decode_char_properties() (broadcast/extended bits)
 * Fixed the connection-request storage bug affecting Crackle PIN cracking and FIFO write bugs
+* Fixed malformed Wireshark captures on the connection-sniff (-c) path, caused by double-stripping the metadata header (issue #83)
+* pcap (ll_phdr) now records the real capture RSSI instead of a fixed -40, and JSON Lines export fills channel/RSSI (PR #68)
+* Made POSIX MICROBIT volume detection tolerate spaces and an index, e.g. macOS "MICROBIT 1" (PR #41)
+* Fixed the "selectrion" typo in the README (issue #82)
 
 version 2.1.2
 
