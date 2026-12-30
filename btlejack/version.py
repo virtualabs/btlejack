@@ -13,5 +13,8 @@ number, and also updated into btlejack's package.
 The release number allows small modifications due to a release error or update,
 such as a wrong packaging or typos.
 """
+# VERSION/RELEASE: protocol & firmware handshake version (must match firmware).
+# __version__: Python package version (read by pyproject.toml); independent of the above.
 VERSION = '2.1'
 RELEASE = '2'
+__version__ = "2.2.0"
