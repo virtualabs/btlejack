@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "btlejack"
+dynamic = ["version"]
+description = "Bluetooth Low Energy Swiss-army knife to sniff, jam and hijack connections"
+readme = {file = "README.rst", content-type = "text/x-rst"}
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{name = "Damien Cauquil", email = "damien.cauquil@digital.security"}]
+keywords = ["bluetooth", "smart", "low", "energy", "hijack", "sniff", "jam"]
+classifiers = [
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+]
+dependencies = ["pyserial"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff"]
+
+[project.scripts]
+btlejack = "btlejack:main"
+
+[project.urls]
+Homepage = "https://github.com/virtualabs/btlejack"
+
+[tool.setuptools]
+packages = ["btlejack", "btlejack.dissect"]
+
+[tool.setuptools.dynamic]
+version = {attr = "btlejack.version.__version__"}
+
+[tool.setuptools.package-data]
+"btlejack" = ["data/btlejack-fw-v1.hex", "data/btlejack-fw-v2.hex"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

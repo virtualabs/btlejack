@@ -2,13 +2,14 @@
 Bluetooth Low Energy session.
 """
 
-import os
 import json
+import os
+from pathlib import Path
 from time import time
 
+
 class BtlejackSessionError(Exception):
-    def __init__(self):
-        super().__init__(self)
+    pass
 
 class BtlejackSession:
     """
@@ -25,23 +26,16 @@ class BtlejackSession:
         Compute session file path and initialize sessions array.
         """
         # ensure the directory exists
-        self._session_dir = os.path.join(
-            os.path.expanduser('~'),
-            '.btlejack',
-        )
-        if not os.path.exists(self._session_dir):
-            try:
-                os.mkdir(self._session_dir)
-            except:
-                raise BtlejackSessionError()
-        elif not os.path.isdir(self._session_dir):
+        session_dir = Path.home() / '.btlejack'
+        try:
+            session_dir.mkdir(exist_ok=True)
+        except OSError as e:
+            raise BtlejackSessionError() from e
+        if not session_dir.is_dir():
             raise BtlejackSessionError()
 
-        self._session_path = os.path.join(
-            os.path.expanduser('~'),
-            '.btlejack',
-            'sessions'
-        )
+        self._session_dir = str(session_dir)
+        self._session_path = str(session_dir / 'sessions')
 
         self.connections = {}
 
@@ -50,27 +44,27 @@ class BtlejackSession:
         """
         Add or update an existing BLE connection to this session.
         """
-        if access_address in self.connections:
-            for key in parameters:
-                self.connections[access_address][key] = parameters[key]
+        key = str(access_address)
+        if key in self.connections:
+            for param in parameters:
+                self.connections[key][param] = parameters[param]
         else:
-            self.connections[access_address] = parameters
-            self.connections[access_address]['start'] = int(time())
+            self.connections[key] = parameters
+            self.connections[key]['start'] = int(time())
 
     def find_connection(self, access_address):
         """
         Search an existing connection.
         """
-        if str(access_address) in self.connections:
-            return self.connections[str(access_address)]
-        return None
+        return self.connections.get(str(access_address))
 
     def remove_connection(self, access_address):
         """
         Remove a given connection from the session.
         """
-        if access_address in self.connections:
-            del self.connections[access_address]
+        key = str(access_address)
+        if key in self.connections:
+            del self.connections[key]
 
     def clear(self):
         """
@@ -86,20 +80,23 @@ class BtlejackSession:
         @return bool True if loading successfully, False otherwise.
         """
         try:
-            session = open(self._session_path, 'r')
-            self.connections = json.load(session)
-            session.close()
+            with open(self._session_path, 'r') as session:
+                self.connections = json.load(session)
             return True
-        except IOError as exc:
+        except (OSError, ValueError):
             return False
 
     def save(self):
         """
         Save current sessions as JSON.
+
+        Writes to a temp file then atomically replaces the target to avoid
+        truncation/corruption if interrupted mid-write.
         """
-        sessionfile = open(self._session_path, 'w')
-        json.dump(self.connections, sessionfile)
-        sessionfile.close()
+        tmp_path = self._session_path + '.tmp'
+        with open(tmp_path, 'w') as sessionfile:
+            json.dump(self.connections, sessionfile)
+        os.replace(tmp_path, self._session_path)
 
 
     @staticmethod

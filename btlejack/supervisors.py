@@ -17,10 +17,30 @@ You may want to implement your supervisor in order to follow a specific behavior
 or simply interact with another user interface.
 """
 
-from btlejack.jobs import SingleSnifferInterface, MultiSnifferInterface
-from btlejack.session import BtlejackSession, BtlejackSessionError
-from btlejack.packets import *
+from collections import namedtuple
+
+from btlejack.jobs import MultiSnifferInterface, SingleSnifferInterface
 from btlejack.link import DeviceError
+from btlejack.packets import (
+    AccessAddressNotification,
+    ChannelMapNotification,
+    ConnectionLostNotification,
+    ConnectionRequestNotification,
+    CrcNotification,
+    Csa2PrngNotification,
+    DebugPacket,
+    HijackStatusNotification,
+    HopIncrementNotification,
+    HopIntervalNotification,
+    PacketRegistry,
+    SendPacketResponse,
+    VerbosePacket,
+)
+from btlejack.session import BtlejackSession, BtlejackSessionError
+
+# Minimal packet wrapper exposing a `.data` attribute, used when rebuilding a
+# synthetic connection packet for downstream LL handlers.
+RawPacket = namedtuple('RawPacket', ['data'])
 
 class Supervisor(object):
     """
@@ -122,13 +142,7 @@ class AccessAddressSniffer(Supervisor):
 
         This method is called every time an access address is detected or updated.
         """
-        print(
-            '[ -%3d dBm] 0x%08x | pkts: %d' % (
-                rssi,
-                address,
-                nb_packets
-            )
-        )
+        print(f'[ -{rssi:3d} dBm] 0x{address:08x} | pkts: {nb_packets}')
 
 
 class ConnectionRecovery(Supervisor):
@@ -157,7 +171,7 @@ class ConnectionRecovery(Supervisor):
         # Retrieve the user session
         try:
             self.session = BtlejackSession.get_instance()
-        except BtlejackSessionError as session_error:
+        except BtlejackSessionError:
             # something went wrong, wont keep the session
             self.session = None
 
@@ -334,7 +348,7 @@ class ConnectionRecovery(Supervisor):
         """
         Connection CRC has been recovered.
         """
-        print('CRC: %06x' % crc)
+        print(f'CRC: {crc:06x}')
 
     def on_chm(self, chm):
         """
@@ -359,19 +373,19 @@ class ConnectionRecovery(Supervisor):
         """
         Hop interval has been recovered.
         """
-        print('Interval: %d' % interval)
+        print(f'Interval: {interval}')
 
     def on_hopincrement(self, increment):
         """
         Hop increment has been recovered.
         """
-        print('Increment: %d' % increment)
+        print(f'Increment: {increment}')
 
     def on_prng_state(self, state):
         """
         CSA2 PRNG state recovered.
         """
-        print('CSA2 PRNG state: %d' % state)
+        print(f'CSA2 PRNG state: {state}')
 
     def on_ll_packet(self, packet):
         """
@@ -428,7 +442,7 @@ class ConnectionSniffer(Supervisor):
         # Retrieve the user session
         try:
             self.session = BtlejackSession.get_instance()
-        except BtlejackSessionError as session_error:
+        except BtlejackSessionError:
             # something went wrong, wont keep the session
             self.session = None
 
@@ -479,13 +493,9 @@ class ConnectionSniffer(Supervisor):
             if self.state == self.STATE_SYNCING:
                 if isinstance(packet, ConnectionRequestNotification):
                     # Rebuild connection packet
-                    class rawpacket:
-                        def __init__(self, payload):
-                            self.data = payload
-
                     pkt = bytes([0]*10) + bytes([0x05 | packet.hdr_flags, 0x22]) + packet.inita + packet.adva + packet.payload
                     self.access_address = 0x8e89bed6
-                    self.on_ll_packet(rawpacket(pkt))
+                    self.on_ll_packet(RawPacket(pkt))
 
                     # Save connection parameters
                     if self.session is not None:
@@ -525,7 +535,7 @@ class ConnectionSniffer(Supervisor):
                 else:
                     self.on_ll_packet(packet)
 
-    def on_connection(self, inita, adva, crc_init, interval, increment, channel_map):
+    def on_connection(self, inita, adva, crc_init, interval, increment, channel_map, timeout):
         print('Got connection !')
 
     def on_ll_packet(self, packet):

@@ -4,7 +4,7 @@ BtleJack: a new Bluetooth Low Energy swiss-army knife
 Btlejack provides everything you need to sniff, jam and hijack Bluetooth Low Energy devices. It relies on one or more `BBC Micro:Bit <http://microbit.org/>`_. devices running a dedicated firmware. You may also
 want to use an `Adafruit's Bluefruit LE sniffer <https://www.adafruit.com/product/2269>`_ or a `nRF51822 Eval Kit <https://www.waveshare.com/wiki/BLE400>`_, as we added support for these devices.
 
-Current version of this tool (2.0) supports BLE 4.x and 5.x. The BLE 5.x support is limited, as it does only support the 1Mbps Uncoded PHY and does not support channel map updates.
+Current version of this tool (2.2) supports BLE 4.x and 5.x. The BLE 5.x support is limited, as it does only support the 1Mbps Uncoded PHY and does not support channel map updates.
 
 
 Requirements
@@ -23,6 +23,15 @@ First, install the ``btlejack`` Python3 client software with Pip:
 
   $ sudo pip3 install btlejack
 
+Install from source
+-------------------
+
+To install the latest development version from a cloned repository:
+
+::
+
+  $ pip install .
+
 
 Then, connect your Micro:Bit device to your computer with a USB cable, mount the associated mass storage device (the mount point must contain **MICROBIT**), and issue the following command:
 
@@ -32,6 +41,8 @@ Then, connect your Micro:Bit device to your computer with a USB cable, mount the
 
 This will program every Micro:Bit device connected to your computer, and make
 them ready to use with Btlejack. It will use the correct firmware version for the current client software, so it is highly recommended to perform this firmware installation procedure each time you update Btlejack.
+
+**NOTE** The firmware install option (``-i``) is only supported on POSIX systems.
 
 If you are using a *Bluefruit LE sniffer* or a *nRF51822 Eval Kit*, then please use an external SWD programmer to flash your device with `this firmware <https://github.com/virtualabs/btlejack-firmware/raw/master/dist/btlejack-firmware-ble400.hex>`_.
 
@@ -65,6 +76,18 @@ add as many devices as you may need:
 
   $ btlejack -d /dev/ttyACM0 -d /dev/ttyACM2 -s
 
+To list the compatible devices Btlejack detects on your system, use ``--list-devices``:
+
+::
+
+  $ btlejack --list-devices
+
+You can also list the cached connections (saved connection parameters) with ``--list-sessions``:
+
+::
+
+  $ btlejack --list-sessions
+
 
 
 Sniffing an existing connection
@@ -75,7 +98,7 @@ First, find an existing connection to target with ``btlejack``:
 ::
 
   $ btlejack -s
-  BtleJack version 1.1
+  BtleJack version 2.1
 
   [i] Enumerating existing connections ...
   [ - 54 dBm] 0xcd91d517 | pkts: 1
@@ -92,7 +115,7 @@ Then, use the `-f` option to follow a specific connection:
 ::
 
   $ btlejack -f 0xdda4845e
-  BtleJack version 1.1
+  BtleJack version 2.1
 
   [i] Detected sniffers:
    > Sniffer #0: fw version 1.1
@@ -119,7 +142,7 @@ The  ``-c`` option supported by ``btlejack`` allows you to specify the target BD
 ::
 
   $ btlejack -c any
-  BtleJack version 1.1
+  BtleJack version 2.1
 
   [i] Detected sniffers:
    > Sniffer #0: version 1.1
@@ -165,7 +188,7 @@ First, hijack an existing connection:
 ::
 
   $ btlejack -f 0x9c68fd30 -t -m 0x1fffffffff
-  BtleJack version 1.1
+  BtleJack version 2.1
 
   [i] Using cached parameters (created on 2018-08-11 01:48:24)
   [i] Detected sniffers:
@@ -268,11 +291,17 @@ Btlejack supports the following DLT formats:
 * DLT_NORDIC_BLE (the one used by Nordic' sniffer)
 * DLT_BLUETOOTH_LE_LL (supported on latest versions of Wireshark)
 
-The output file may be specified using the `-o` option, while the output format may be specified with the `-x` option. Valid formats values are: `ll_phdr`, `nordic`, or `pcap` (default).
+The output file may be specified using the `-o` option, while the output format may be specified with the `-x` option. Valid formats values are: `ll_phdr`, `nordic`, `pcap` (default), or `jsonl`.
 
 ::
 
   $ btlejack -f 0xac56bc12 -x nordic -o capture.nordic.pcap
+
+The ``jsonl`` format writes one JSON object per line (JSON Lines), handy for scripting and log pipelines. Each line carries the timestamp, access address, channel, RSSI, raw hex and, when the payload dissects, the decoded ATT fields:
+
+::
+
+  $ btlejack -f 0xac56bc12 -x jsonl -o capture.jsonl
 
 
 The ``ll_phdr`` export type is useful when sniffing an encrypted connection, as it is also supported by `crackle <https://github.com/mikeryan/crackle>`_. So if you want to sniff and break encrypted connections, this is the way to go.
@@ -320,7 +349,7 @@ If you have previously enabled **virtual ethernet over USB** (RNDIS), e.g. to se
 Bluetooth LE 5 & 5.1 support
 ============================
 
-This version supports Bluetooth Low Energy versions 5 and 5.1 and especially the new *channel selectrion algorithm* introduced
+This version supports Bluetooth Low Energy versions 5 and 5.1 and especially the new *channel selection algorithm* introduced
 in version 5 (CSA #2). However, since the hardware used does not support the two new PHYs added from version 5, it will only be
 able to sniff, jam, and maybe hijack connections using the **1Mbps uncoded PHY**.
 

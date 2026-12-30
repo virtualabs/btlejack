@@ -9,24 +9,34 @@ It works with a compatible hardware (usually a BBC Micro:Bit) preprogrammed
 with the correct firmware.
 """
 
+import datetime
 import os
+import re
+import shutil
 import signal
 import sys
-import datetime
-import re
-
-from subprocess import check_output
 from argparse import ArgumentParser
+from subprocess import check_output
 
-from btlejack.pcap import (PcapBleWriter, PcapNordicTapWriter,
-                           PcapBlePHDRWriter, FifoError)
-from btlejack.ui import (CLIAccessAddressSniffer, CLIConnectionRecovery,
-                         CLIConnectionSniffer, ForcedTermination,
-                         SnifferUpgradeRequired)
-from btlejack.helpers import *
-from btlejack.link import DeviceError
-from btlejack.version import VERSION
+from btlejack.helpers import bytes_to_bd_addr  # noqa: F401  (re-exported for callers/tests)
+from btlejack.link import DeviceError, list_devices
+from btlejack.pcap import (
+    FifoError,
+    JsonLinesWriter,
+    PcapBlePHDRWriter,
+    PcapBleWriter,
+    PcapNordicTapWriter,
+)
 from btlejack.session import BtlejackSession, BtlejackSessionError
+from btlejack.ui import (
+    CLIAccessAddressSniffer,
+    CLIConnectionRecovery,
+    CLIConnectionSniffer,
+    ForcedTermination,
+    SnifferUpgradeRequired,
+)
+from btlejack.version import VERSION
+
 
 def bd_address_to_int(bd_address):
     """
@@ -140,8 +150,10 @@ def main():
         '-x',
         '--output-format',
         dest='output_format',
-        default='pcap',
-        help='PCAP output format: `ll_phdr`, `nordic` or `pcap`'
+        type=str.lower,
+        choices=['ll_phdr', 'nordic', 'pcap', 'jsonl'],
+        default=None,
+        help='Output format: `ll_phdr`, `nordic`, `pcap` (default) or `jsonl`'
     )
 
     parser.add_argument(
@@ -195,11 +207,53 @@ def main():
         help='Channel map recovery timeout'
     )
 
+    parser.add_argument(
+        '--list-devices',
+        action='store_true',
+        dest='list_devices',
+        default=False,
+        help='List connected Micro:Bit devices and exit'
+    )
+
+    parser.add_argument(
+        '--list-sessions',
+        action='store_true',
+        dest='list_sessions',
+        default=False,
+        help='List cached connections and exit'
+    )
+
     args = parser.parse_args()
     supervisor = None
 
-    print('BtleJack version %s' % VERSION)
+    print(f'BtleJack version {VERSION}')
     print('')
+
+    if args.list_devices:
+        devices = list_devices()
+        if devices:
+            for port, description in devices:
+                print(f'{port} — {description}')
+        else:
+            print('[i] No compatible Micro:Bit device found')
+        sys.exit(0)
+
+    if args.list_sessions:
+        session = BtlejackSession.get_instance()
+        session.load()
+        if session.connections:
+            for aa, params in session.connections.items():
+                crcinit = params.get('crcinit')
+                chm = params.get('chm', params.get('channel_map'))
+                start = params.get('start')
+                start_str = (
+                    datetime.datetime.fromtimestamp(start).strftime('%Y-%m-%d %H:%M:%S')
+                    if start else 'unknown'
+                )
+                print(f'AA: {aa}  crcinit: {crcinit}  channel map: {chm}  started: {start_str}')
+        else:
+            print('[i] No cached connections')
+        sys.exit(0)
 
     # upgrade sniffers
     if args.install:
@@ -221,73 +275,78 @@ def main():
         }
 
         if os.name == 'posix':
-            mount_output = check_output('mount').splitlines()
-            mounted_volumes = [x.split()[2] for x in mount_output]
             flashed = 0
-            for volume in mounted_volumes:
-                if re.match(b'.*MICROBIT[0-9]*$', volume):
+            for line in check_output(['mount']).splitlines():
+                line = line.decode('ascii', errors='replace')
+                # Capture the mount point of a MICROBIT volume, tolerating
+                # spaces and a trailing index (e.g. macOS "MICROBIT 1"). The
+                # old split()[2] + MICROBIT[0-9]*$ match dropped those (#41).
+                match = re.match(r'^\S+ on (.*MICROBIT(?:\s?[0-9]+)?)', line)
+                if match:
+                    vol = match.group(1)
                     # Determine Micro:Bit version, as specified in
                     # https://microbit.org/get-started/user-guide/firmware/
                     try:
                         # Retrieve firmware version
                         firmware_version = 0
-                        details_path = os.path.join(volume.decode('ascii'),'DETAILS.TXT')
+                        details_path = os.path.join(vol, 'DETAILS.TXT')
                         if os.path.exists(details_path) and os.path.isfile(details_path):
                             # Read DETAILS.TXT
-                            details = open(details_path,'r').read()
+                            with open(details_path, 'r') as details_file:
+                                details = details_file.read()
                             version = re.findall('Interface Version: ([0-9]+)', details)
                             if len(version) > 0:
                                 firmware_version = int(version[0])
-                        
+
                         # Pick the correct Btlejack firmware and deploy
                         if firmware_version > 0 and firmware_version in supported_fw_versions:
-                            print('[i] Flashing %s with %s ...' % (
-                                volume.decode('ascii'), os.path.basename(supported_fw_versions[firmware_version])
-                            ))
-                            path = os.path.join(volume.decode('ascii'),'fw.hex')
-                            fw = open(supported_fw_versions[firmware_version],'r').read()
+                            fw_path = supported_fw_versions[firmware_version]
+                            print(f'[i] Flashing {vol} with {os.path.basename(fw_path)} ...')
+                            path = os.path.join(vol, 'fw.hex')
                             # copy our firmware on it
-                            with open(path, 'wb') as output:
-                                output.write(fw.encode('ascii'))
+                            shutil.copyfile(fw_path, path)
                             flashed += 1
                         else:
-                            print('[!] Micro:Bit version could not be determined for %s' % volume.decode('ascii'))
+                            print(f'[!] Micro:Bit version could not be determined for {vol}')
 
-                    except IOError as err:
-                        print('[!] Could not access DETAILS.TXT for %s' % volume.decode('ascii'))
+                    except IOError:
+                        print(f'[!] Could not access DETAILS.TXT for {vol}')
 
             if flashed > 0:
-                print('[i] Flashed %d devices' % flashed)
+                print(f'[i] Flashed {flashed} devices')
             else:
                 print('[i] No sniffer found, make sure all your devices are mounted as mass storage devices before flashing.')
-            sys.exit(1)
+            sys.exit(0)
         else:
             print('[!] This feature does not support your operating system, sorry.')
 
     if args.flush:
         try:
             BtlejackSession.get_instance().clear()
-            BtlejackSession.get_instance().save()
             print('[i] Stored connections cleared')
-        except BtlejackSessionError as error:
+        except BtlejackSessionError:
             pass
     else:
         try:
             BtlejackSession.get_instance().load()
-        except BtlejackSessionError as error:
+        except BtlejackSessionError:
             print('[!] Cannot load connections cache')
 
     # Create output if required
     if args.output is not None or args.output_fifo is not None:
-        if args.output_format.lower() not in ['ll_phdr', 'nordic', 'pcap']:
-            print('[!] Unknown specified output format (%s). Supported formats are: ll_phdr, nordic, pcap' % args.output_format)
-            sys.exit(-1)
-        if args.output_format.lower().strip() == 'nordic':
+        fmt = (args.output_format or 'pcap').lower().strip()
+        if fmt == 'nordic':
             output = PcapNordicTapWriter(args.output, args.output_fifo)
-        elif args.output_format.lower().strip() == 'll_phdr':
+        elif fmt == 'll_phdr':
             output = PcapBlePHDRWriter(args.output, args.output_fifo)
+        elif fmt == 'jsonl':
+            if args.output is None:
+                print('[!] jsonl output does not support --output-fifo; use -o FILE')
+                sys.exit(-1)
+            output = JsonLinesWriter(output=args.output)
         else:
-            print('[i] No output format supplied, pcap format will be used')
+            if args.output_format is None:
+                print('[i] No output format supplied, pcap format will be used')
             output = PcapBleWriter(args.output, args.output_fifo)
     else:
         output = None
@@ -296,12 +355,16 @@ def main():
     if args.scan_aa:
         try:
             supervisor = CLIAccessAddressSniffer(verbose=args.verbose, devices=args.devices)
-        except DeviceError as error:
+        except DeviceError:
             print('[!] Please connect a compatible Micro:Bit in order to use BtleJack')
             sys.exit(-1)
 
     elif args.follow is not None:
-        aa = int(args.follow, 16)
+        try:
+            aa = int(args.follow, 16)
+        except ValueError:
+            print('[!] Invalid access address')
+            sys.exit(-1)
         if args.chm is not None:
             chm = int(args.chm, 16)
         else:
@@ -325,10 +388,9 @@ def main():
                 creation_date = datetime.datetime.fromtimestamp(
                     cached_parameters['start']
                 ).strftime('%Y-%m-%d %H:%M:%S')
-                print('[i] Using cached parameters (created on %s)' % creation_date)
+                print(f'[i] Using cached parameters (created on {creation_date})')
 
             try:
-                #print('ble v5: %s' % args.v5)
                 supervisor = CLIConnectionRecovery(
                     aa,
                     channel_map=chm,
@@ -342,10 +404,10 @@ def main():
                     timeout=args.timeout,
                     v5=args.v5
                 )
-            except SnifferUpgradeRequired as su:
+            except SnifferUpgradeRequired:
                 print("[i] Quitting, please upgrade your sniffer firmware (-i option if you are using a Micro:Bit)")
 
-        except DeviceError as error:
+        except DeviceError:
             print('[!] Please connect a compatible Micro:Bit in order to use BtleJack')
             sys.exit(-1)
 
@@ -363,13 +425,13 @@ def main():
                     verbose=args.verbose,
                     devices=args.devices
                 )
-            except SnifferUpgradeRequired as su:
+            except SnifferUpgradeRequired:
                 print("[i] Quitting, please upgrade your sniffer firmware (-i option if you are using a Micro:Bit)")
-            except DeviceError as error:
+            except DeviceError:
                 print('[!] Please connect a compatible Micro:Bit in order to use BtleJack')
                 sys.exit(-1)
         else:
-            print('[!] Wrong Bluetooth Address format: %s' % args.connreq)
+            print(f'[!] Wrong Bluetooth Address format: {args.connreq}')
     elif not args.flush and not args.install:
         parser.print_help()
         sys.exit(-2)
@@ -388,9 +450,9 @@ def main():
         if supervisor is not None:
             while True:
                 supervisor.process_packets()
-    except ForcedTermination as e:
+    except ForcedTermination:
         print('[i] Quitting')
-    except IOError as io_error:
+    except IOError:
         print('[!] File access/write error occured, quitting.')
-    except FifoError as fifo_err:
+    except FifoError:
         print('[!] An error occured while accessing fifo.')
