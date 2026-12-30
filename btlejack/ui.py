@@ -1,18 +1,50 @@
-import signal
 import sys
-
+from struct import pack, unpack
+from threading import Lock, Thread
 from time import time
-from threading import Thread, Lock
-from halo import Halo
 
-from .supervisors import ConnectionRecovery, AccessAddressSniffer, ConnectionSniffer
-from .pcap import PcapBleWriter, PcapNordicTapWriter, PcapBlePHDRWriter
+from .dissect.att import (
+    ATT,
+    UUID,
+    ErrorResponse,
+    ExchangeMtuRequest,
+    GATTCharacteristicDeclaration,
+    PrimaryServicesUUID,
+    ReadByGroupTypeRequest,
+    ReadByGroupTypeResponse,
+    ReadByTypeRequest,
+    ReadByTypeResponse,
+    ReadRequest,
+    ReadResponse,
+    WriteCommand,
+    WriteRequest,
+)
+from .dissect.l2cap import L2CAP, L2CAPException
 from .helpers import bytes_to_bd_addr
-
-from .dissect.att import *
-from .dissect.l2cap import *
-
+from .pcap import JsonLinesWriter, PcapBlePHDRWriter, PcapNordicTapWriter
+from .spinner import Spinner
+from .supervisors import AccessAddressSniffer, ConnectionRecovery, ConnectionSniffer
 from .version import VERSION
+
+
+def hexdump(data):
+    """Space-separated lowercase hex dump of a bytes-like object."""
+    return bytes(data).hex(' ')
+
+
+def decode_char_properties(prop):
+    """Decode a GATT characteristic properties bitfield into a string."""
+    names = [
+        (1 << 0, 'broadcast '),
+        (1 << 1, 'read '),
+        (1 << 2, 'write_without_resp '),
+        (1 << 3, 'write '),
+        (1 << 4, 'notify '),
+        (1 << 5, 'indicate '),
+        (1 << 6, 'authenticated '),
+        (1 << 7, 'extended '),
+    ]
+    return ''.join(label for bit, label in names if prop & bit)
 
 class ForcedTermination(Exception):
     def __init__(self):
@@ -71,7 +103,7 @@ class PromptThread(Thread):
                 self.supervisor.send_packet(
                     payload
                 )
-            except:
+            except ValueError:
                 sys.stdout.write('\nInvalid hex data\n')
 
     def do_write_cmd(self, parameters):
@@ -81,12 +113,15 @@ class PromptThread(Thread):
         if len(parameters) >= 3:
             handle = int(parameters[0], 16)
             write_type = parameters[1].lower().strip()
-            if write_type.lower() == 'int':
+            if write_type == 'int':
                 value = pack('<I', int(parameters[2]))
-            elif write_type.lower() == 'str':
+            elif write_type == 'str':
                 value = bytes(parameters[2], 'utf-8')
-            elif write_type.lower() == 'hex':
+            elif write_type == 'hex':
                 value = bytes(bytearray.fromhex(parameters[2]))
+            else:
+                sys.stdout.write('\nYou must specify a valid data type (int, str, hex)\n')
+                return
             payload = L2CAP(ATT(WriteCommand(
                 handle,
                 value
@@ -101,17 +136,15 @@ class PromptThread(Thread):
         if len(parameters) >= 3:
             handle = int(parameters[0], 16)
             write_type = parameters[1].lower().strip()
-            if write_type.lower() == 'int':
+            if write_type == 'int':
                 value = pack('<I', int(parameters[2]))
-            elif write_type.lower() == 'str':
+            elif write_type == 'str':
                 value = bytes(parameters[2], 'utf-8')
-                #print(value)
-            elif write_type.lower() == 'hex':
-                try:
-                  value = bytes(bytearray.fromhex(parameters[2]))
-                except:
-                  sys.stdout.write('\nInvalid hex data\n')
-                  return
+            elif write_type == 'hex':
+                value = bytes(bytearray.fromhex(parameters[2]))
+            else:
+                sys.stdout.write('\nYou must specify a valid data type (int, str, hex)\n')
+                return
             payload = L2CAP(ATT(WriteRequest(
                 handle,
                 value
@@ -162,9 +195,11 @@ class PromptThread(Thread):
         """
         Parse service discovery response
         """
+        last_end = None
         for service in response.attr_datas:
             start, end = unpack('<HH', service[:4])
-            print('start: %04x end: %04x' % (start,end))
+            last_end = end
+            print('start: %04x end: %04x' % (start, end))
             uuid = UUID(service[4:])
             self.services.append(
                 {
@@ -174,10 +209,10 @@ class PromptThread(Thread):
                     'characteristics':{}
                 }
             )
-        if end == 0xffff:
+        if last_end is None or last_end == 0xffff:
             self._services_discovered()
         else:
-            payload = L2CAP(ATT(ReadByGroupTypeRequest(end+1, 0xffff, PrimaryServicesUUID()))).to_bytes()
+            payload = L2CAP(ATT(ReadByGroupTypeRequest(last_end+1, 0xffff, PrimaryServicesUUID()))).to_bytes()
             self.supervisor.send_packet(
                 bytes([0x02, len(payload)]) + payload
             )
@@ -233,27 +268,15 @@ class PromptThread(Thread):
             sys.stdout.write('\r Discovered services:\n')
             # print our results
             for service in self.services:
-                print('Service UUID: %s' % service['uuid'])
+                print(f"Service UUID: {service['uuid']}")
                 for charac in service['characteristics']:
                     c = service['characteristics'][charac]
                     prop = c['properties']
-                    prop_s = ''
-                    if prop & (1<<1) == (1<<1):
-                        prop_s += 'read '
-                    if prop & (1<<2) == (1<<2):
-                        prop_s += 'write_without_resp '
-                    if prop & (1<<3) == (1<<3):
-                        prop_s += 'write '
-                    if prop & (1<<4) == (1<<4):
-                        prop_s += 'notify '
-                    if prop & (1<<5) == (1<<5):
-                        prop_s += 'indicate '
-                    if prop & (1<<6) == (1<<6):
-                        prop_s += 'authenticated '
-                    print(' Characteristic UUID: %s' % str(c['uuid']))
-                    print('   | handle: %04x' % c['handle'])
-                    print('   | properties: %s (%02x)' % (prop_s, prop))
-                    print('   \ value handle: %04x' % c['value'])
+                    prop_s = decode_char_properties(prop)
+                    print(f" Characteristic UUID: {c['uuid']}")
+                    print(f"   | handle: {c['handle']:04x}")
+                    print(f"   | properties: {prop_s} ({prop:02x})")
+                    print(f"   \\ value handle: {c['value']:04x}")
                     print('')
         else:
             self.start_handle = self.services[self.service]['start_handle']
@@ -277,7 +300,10 @@ class PromptThread(Thread):
                 elif isinstance(response, ReadByGroupTypeResponse):
                     self._services_discover_next(response)
                 else:
-                    self._services_discover_error()
+                    # Unexpected/undissectable response: end discovery gracefully
+                    # instead of crashing the prompt thread.
+                    print(f'[!] Unexpected service-discovery response: {response}')
+                    self._services_discovered()
             elif self.discovering_characs:
                 # Parse answer
                 response = L2CAP.from_bytes(packet.data[12:]).payload.payload
@@ -286,8 +312,9 @@ class PromptThread(Thread):
                 elif isinstance(response, ReadByTypeResponse):
                     self._services_charac_discovered(response)
                 else:
-                    #self._services_charac_discover_error()
-                    print(response.payload.payload)
+                    # Unexpected/undissectable response during characteristic
+                    # discovery: show it rather than crash on a missing attr.
+                    print(f'[!] Unexpected characteristic response: {response}')
             elif self.reading:
                 response = L2CAP.from_bytes(packet.data[12:]).payload.payload
                 if isinstance(response, ErrorResponse):
@@ -295,17 +322,27 @@ class PromptThread(Thread):
                     sys.stdout.write('\r>> Error while reading\nbtlejack> ')
                 elif isinstance(response, ReadResponse):
                     self.reading = False
-                    value = response.value
-                    value_hex = ' '.join(['%02x' % c for c in value])
-                    sys.stdout.write('\rread>> %s\nbtlejack> ' % value_hex)
+                    value_hex = hexdump(response.value)
+                    sys.stdout.write(f'\rread>> {value_hex}\nbtlejack> ')
             else:
-                pkt = packet.data[10:]
-                pkt_hex = ' '.join(['%02x' % c for c in pkt])
-                sys.stdout.write('\r>> %s\nbtlejack> '%pkt_hex)
-        except L2CAPException as l2cap_error:
+                pkt_hex = hexdump(packet.data[10:])
+                sys.stdout.write(f'\r>> {pkt_hex}\nbtlejack> ')
+        except L2CAPException:
             # We got here because we caught something that is not L2CAP, that means
             # the connection is encrypted, so we have to notice the user in consequence
             sys.stdout.write('\r[!] Bad L2CAP packet received, connection must be encrypted.')
+
+    def do_help(self, parameters):
+        """
+        List available commands.
+        """
+        sys.stdout.write('\nAvailable commands:\n')
+        for name in sorted(dir(self)):
+            if name.startswith('do_'):
+                method = getattr(self, name)
+                doc = (method.__doc__ or '').strip().splitlines()
+                summary = doc[0].strip() if doc else ''
+                sys.stdout.write(f'  {name[3:]:<12} {summary}\n')
 
     def dispatch_command(self, command):
         words = command.split(' ')
@@ -313,10 +350,12 @@ class PromptThread(Thread):
             words.remove('')
         if len(words) > 0:
             command = words[0].lower()
-            if hasattr(self, 'do_%s' % command):
-                method = getattr(self, 'do_%s' % command)
-                if method is not None and callable(method):
+            method = getattr(self, 'do_%s' % command, None)
+            if callable(method):
+                try:
                     method(words[1:])
+                except ValueError:
+                    sys.stdout.write('\nInvalid argument\n')
             else:
                 sys.stdout.write('\nCommand not found\n')
 
@@ -338,7 +377,7 @@ class CLIAccessAddressSniffer(AccessAddressSniffer):
         # Display sniffer version
         major,minor = [int(v) for v in VERSION.split('.')]
         version = self.interface.get_version()
-        if major != version[0] and minor != version[1]:
+        if (major == version[0] and (minor > version[1])) or (major > version[0]):
             print(' -!!!- You must update the firmware of this sniffer -!!!-')
             raise SnifferUpgradeRequired()
 
@@ -376,28 +415,20 @@ class CLIConnectionSniffer(ConnectionSniffer):
         versions = self.interface.get_version()
         print('[i] Detected sniffers:')
         for i, version in enumerate(versions):
-            print(' > Sniffer #%d: version %d.%d' % (i, version[0], version[1]))
+            print(f' > Sniffer #{i}: version {version[0]}.{version[1]}')
             if (major == version[0] and (minor > version[1])) or (major > version[0]):
                 print(' -!!!- You must update the firmware of this sniffer -!!!-')
                 raise SnifferUpgradeRequired()
 
     def on_connection(self, inita, adva, crc_init, interval, increment, channel_map, timeout):
-        print('[i] Got CONNECT_REQ packet from %s to %s' % (
-            bytes_to_bd_addr(inita),
-            bytes_to_bd_addr(adva)
-        ))
-        print(' |-- Access Address: 0x%08x' % self.access_address)
-        print(' |-- CRC Init value: 0x%06x' % crc_init)
-        print(' |-- Hop interval: %d' % interval)
-        print(' |-- Hop increment: %d' % increment)
-        print(' |-- Channel Map: %02x%02x%02x%02x%02x' % (
-            channel_map[4],
-            channel_map[3],
-            channel_map[2],
-            channel_map[1],
-            channel_map[0]
-        ))
-        print(' |-- Timeout: %d ms' % (timeout * 10) )
+        print(f'[i] Got CONNECT_REQ packet from {bytes_to_bd_addr(inita)} to {bytes_to_bd_addr(adva)}')
+        print(f' |-- Access Address: 0x{self.access_address:08x}')
+        print(f' |-- CRC Init value: 0x{crc_init:06x}')
+        print(f' |-- Hop interval: {interval}')
+        print(f' |-- Hop increment: {increment}')
+        print(f' |-- Channel Map: {channel_map[4]:02x}{channel_map[3]:02x}'
+              f'{channel_map[2]:02x}{channel_map[1]:02x}{channel_map[0]:02x}')
+        print(f' |-- Timeout: {timeout * 10} ms')
         print('')
 
     def on_ll_packet(self, packet):
@@ -409,13 +440,14 @@ class CLIConnectionSniffer(ConnectionSniffer):
         ts_usec = int((timestamp - ts_sec)*1000000)
         if self.output is not None:
 
-            # Is it a Nordic Tap output format ?
-            if isinstance(self.output, PcapNordicTapWriter) or isinstance(self.output, PcapBlePHDRWriter):
+            # Writers that consume the full captured frame (metadata + LL PDU)
+            # and strip the 10-byte header themselves.
+            if isinstance(self.output, (PcapNordicTapWriter, PcapBlePHDRWriter, JsonLinesWriter)):
                 self.output.write_packet(ts_sec, ts_usec, self.access_address, packet.data)
             else:
                 self.output.write_packet(ts_sec, ts_usec, self.access_address, packet.data[10:])
 
-        pkt_hex = ' '.join(['%02x' % c for c in packet.data[10:]])
+        pkt_hex = hexdump(packet.data[10:])
         print('LL Data: ' + pkt_hex)
 
 
@@ -476,30 +508,27 @@ class CLIConnectionRecovery(ConnectionRecovery):
         versions = self.interface.get_version()
         print('[i] Detected sniffers:')
         for i, version in enumerate(versions):
-            print(' > Sniffer #%d: fw version %d.%d' % (i, version[0], version[1]))
+            print(f' > Sniffer #{i}: fw version {version[0]}.{version[1]}')
             if (major == version[0] and (minor > version[1])) or (major > version[0]):
                 print(' -!!!- You must update the firmware of this sniffer -!!!-')
                 raise SnifferUpgradeRequired()
 
         print('')
-        print('[i] Synchronizing with connection 0x%08x ...' % access_address)
-        #self.spinner = Spinner('Computing CRCInit value')
+        print(f'[i] Synchronizing with connection 0x{access_address:08x} ...')
         if crc is None:
-            self.spinner = Halo(text='Computing CRCInit value', spinner='line')
+            self.spinner = Spinner(text='Computing CRCInit value', spinner='line')
         elif channel_map is not None:
-            print('✓ CRCInit: 0x%006x' % crc)
-            print('✓ Channel map is provided: 0x%010x' % self.chm)
+            print(f'✓ CRCInit: 0x{crc:06x}')
+            print(f'✓ Channel map is provided: 0x{self.chm:010x}')
             if self.v5 and hop_interval:
                 # if csa2 is selected and chm and hop_interval provided, then solve prng
-                print('✓ Hop interval is provided: %d' % self.hop_interval)
-                self.spinner = Halo('Recovering PRNG internal counter', spinner='line')
-                #self.spinner.start()
-                #self.interface.recover_prng(self.access_address, self.crc, self.chm, self.hop_interval)
+                print(f'✓ Hop interval is provided: {self.hop_interval}')
+                self.spinner = Spinner('Recovering PRNG internal counter', spinner='line')
             else:
-                self.spinner = Halo(text='Computing hop interval', spinner='line')
+                self.spinner = Spinner(text='Computing hop interval', spinner='line')
         else:
-            print('✓ CRCInit: 0x%006x' % crc)
-            self.spinner = Halo(text='Determining channel map', spinner='line')
+            print(f'✓ CRCInit: 0x{crc:06x}')
+            self.spinner = Spinner(text='Determining channel map', spinner='line')
         self.spinner.start()
         self.access_address = access_address
 
@@ -522,11 +551,11 @@ class CLIConnectionRecovery(ConnectionRecovery):
         """
         self.crc = crc
         self.spinner.stop_and_persist(
-            symbol='✓'.encode('utf-8'),
-            text='CRCInit = 0x%06x'%crc
+            symbol='✓',
+            text=f'CRCInit = 0x{crc:06x}'
         )
         if self.chm_provided:
-            print('✓ Channel map is provided: 0x%010x' % self.chm)
+            print(f'✓ Channel map is provided: 0x{self.chm:010x}')
             #print(self.v5)
             if self.v5:
                 # Skip hop cchm ...
@@ -545,11 +574,11 @@ class CLIConnectionRecovery(ConnectionRecovery):
         """
         self.chm = chm
         self.spinner.stop_and_persist(
-            symbol='✓'.encode('utf-8'),
-            text='Channel Map = 0x%010x'%chm
+            symbol='✓',
+            text=f'Channel Map = 0x{chm:010x}'
         )
         if self.hop_provided:
-            print('✓ Hop interval is provided: %d' % self.hop_interval)
+            print(f'✓ Hop interval is provided: {self.hop_interval}')
             self.spinner.text = 'Computing hop increment'
             self.spinner.start()
         else:
@@ -573,8 +602,8 @@ class CLIConnectionRecovery(ConnectionRecovery):
         Hop interval has been recovered.
         """
         self.spinner.stop_and_persist(
-            symbol='✓'.encode('utf-8'),
-            text='Hop interval = %d'%interval
+            symbol='✓',
+            text=f'Hop interval = {interval}'
         )
         if self.v5:
             self.spinner.text = 'Recovering PRNG internal counter'
@@ -589,8 +618,8 @@ class CLIConnectionRecovery(ConnectionRecovery):
         Hop increment has been recovered.
         """
         self.spinner.stop_and_persist(
-            symbol='✓'.encode('utf-8'),
-            text='Hop increment = %d'%increment
+            symbol='✓',
+            text=f'Hop increment = {increment}'
         )
         if self._hijack:
             print('[i] Synchronized, hijacking in progress ...')
@@ -606,8 +635,8 @@ class CLIConnectionRecovery(ConnectionRecovery):
         CSA2 PRNG State has been recovered
         """
         self.spinner.stop_and_persist(
-            symbol='✓'.encode('utf-8'),
-            text='CSA2 PRNG counter = %d'%state
+            symbol='✓',
+            text=f'CSA2 PRNG counter = {state}'
         )
         if self._hijack:
             print('[i] Synchronized, hijacking in progress ...')
@@ -632,14 +661,14 @@ class CLIConnectionRecovery(ConnectionRecovery):
             ts_usec = int((timestamp - ts_sec)*1000000)
             if self.output is not None:
                 self.output.write_packet(ts_sec, ts_usec, self.access_address, packet.data)
-            pkt_hex = ' '.join(['%02x' % c for c in packet.data[10:]])
+            pkt_hex = hexdump(packet.data[10:])
             print('LL Data: ' + pkt_hex)
 
     def on_hijacking_success(self):
         """
         Hijacking was successful, hijacker now owns this connection.
         """
-        print('[i] Connection successfully hijacked, it is all yours \o/')
+        print(r'[i] Connection successfully hijacked, it is all yours \o/')
         self._pt = PromptThread(self)
         self._pt.start()
 
